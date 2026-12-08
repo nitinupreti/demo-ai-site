@@ -79,7 +79,7 @@ export function buildReport({
   const lines = [];
   lines.push('# AEM migration report', '');
   lines.push(`- Status: **${status}**`);
-  lines.push(`- Source: ${state?.inputs?.SITE_URL || 'n/a'}`);
+  lines.push(`- Source: ${state?.inputs?.FIGMA_URL ? `${state.inputs.FIGMA_URL} (Figma)` : state?.inputs?.SITE_URL || 'n/a'}`);
   lines.push(`- Target: http://${state?.inputs?.AEM_HOST}:${state?.inputs?.AEM_PORT}`);
   lines.push(`- Run: ${state?.run_id}`);
   lines.push(`- Total time: ${formatDuration(state?.duration_seconds)}`

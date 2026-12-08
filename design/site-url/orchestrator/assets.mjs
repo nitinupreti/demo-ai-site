@@ -9,6 +9,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { escapeJcrValue } from './jcr-xml.mjs';
 
@@ -198,6 +199,23 @@ export function ensureFilterRoot({ repoRoot, filterPath, jcrPath }) {
 }
 
 /**
+ * A Figma source is a local snapshot, so its media are `file:` URLs, which fetch cannot open.
+ * They are read from disk and typed by extension; every other URL is fetched as before.
+ */
+async function fetchAsset(url, fetchFn) {
+  if (!url.startsWith('file:')) return fetchFn(url, { redirect: 'follow' });
+  const bytes = fs.readFileSync(fileURLToPath(url));
+  const extension = path.extname(fileURLToPath(url)).slice(1).toLowerCase();
+  const mime = Object.entries(EXTENSION_BY_MIME).find(([, value]) => value === extension)?.[0] || null;
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: (name) => (name.toLowerCase() === 'content-type' ? mime : null) },
+    arrayBuffer: async () => bytes,
+  };
+}
+
+/**
  * Downloads every discovered image into `damRoot`, replacing whatever was there before.
  * Returns a manifest mapping each source URL to the DAM path workers must author.
  */
@@ -218,7 +236,7 @@ export async function acquireAssets({
 
   for (const record of requested) {
     try {
-      const response = await fetchFn(record.url, { redirect: 'follow' });
+      const response = await fetchAsset(record.url, fetchFn);
       if (!response.ok) {
         failures.push({ url: record.url, reason: `HTTP ${response.status}` });
         continue;

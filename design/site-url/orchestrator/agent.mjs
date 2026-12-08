@@ -100,6 +100,8 @@ function buildArguments({ promptPath, model, effort, maxContinues, name }) {
     '--no-remote-export',
     '--no-auto-update',
     '--name', name,
+    // Figma meters MCP reads per month; only the capture step may spend them.
+    '--disable-mcp-server', 'figma',
     '--deny-tool', 'shell(git reset:*)',
     '--deny-tool', 'shell(git clean:*)',
     '--deny-tool', 'shell(git checkout:*)',

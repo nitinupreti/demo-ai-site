@@ -45,6 +45,7 @@ discover.mjs - deterministic source discovery
   --settle-ms <number>     Dynamic-injection settle time (default: 3000); a breakpoint whose
                            geometry is still moving is recaptured once at 3x this value
   --headed                 Run Chromium headed
+  --figma-capture <file>   capture.json of a Figma source; recorded as the source's origin
   --help
 `);
 }
@@ -110,7 +111,7 @@ function geometryStillMoving(readiness) {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2), {
-    values: ['url', 'out', 'breakpoints', 'dpr', 'run-id', 'settle-ms'],
+    values: ['url', 'out', 'breakpoints', 'dpr', 'run-id', 'settle-ms', 'figma-capture'],
     flags: ['headed', 'help'],
     defaults: { breakpoints: DEFAULT_BREAKPOINTS.join(','), dpr: '1', 'settle-ms': '3000' },
   });
@@ -125,6 +126,10 @@ async function main() {
   const settleMs = Number.parseInt(options['settle-ms'], 10);
   const outDir = ensureDir(path.resolve(options.out));
   const startedAt = Date.now();
+  // A Figma source is captured to a local snapshot; the design link is what the run migrates.
+  const figmaCapture = options['figma-capture']
+    ? JSON.parse(fs.readFileSync(path.resolve(options['figma-capture']), 'utf8'))
+    : null;
 
   const browser = await launchBrowser({ headless: !options.headed });
   const perBreakpoint = {};
@@ -286,6 +291,15 @@ async function main() {
       final_url: sourceMeta?.navigation.final_url || options.url,
       http_status: sourceMeta?.navigation.http_status ?? null,
       metadata: sourceMeta?.metadata || {},
+      ...(figmaCapture ? {
+        kind: 'figma',
+        figma: {
+          url: figmaCapture.figma_url,
+          file_key: figmaCapture.file_key,
+          node_id: figmaCapture.node_id,
+          frames: (figmaCapture.frames || []).map(({ id, name, width, height }) => ({ id, name, width, height })),
+        },
+      } : {}),
     },
     breakpoints,
     dpr,

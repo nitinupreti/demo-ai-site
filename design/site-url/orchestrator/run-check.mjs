@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 
 import {
   AGENT_ROLES, DEFAULTS, agentTuning, describeModel, orchestrate, parseArgs, preferredModelIndex,
@@ -921,6 +922,127 @@ const offline = await verifyBundles({
 });
 expect(offline.status === 'UNKNOWN' && offline.broken.length === 0,
   `an unreachable console must be UNKNOWN, not PASS or FAIL, got ${offline.status}`);
+
+// Without a Figma source, a role prompt is exactly what it always was.
+const sitePlannerPrompt = fs.readFileSync(path.join(evidenceDir, 'agents', 'planner-1', 'prompt.md'), 'utf8');
+const promptsRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'prompts');
+const standingPlanner = `${fs.readFileSync(path.join(promptsRoot, '_contract.md'), 'utf8')}\n\n${fs.readFileSync(path.join(promptsRoot, 'planner.md'), 'utf8')}\n\n## Task`;
+expect(sitePlannerPrompt.startsWith(standingPlanner),
+  'a site-URL run must hand the planner the unchanged contract and role prompt');
+
+// A Figma source is captured through the Figma MCP, built into a snapshot and scanned like a page;
+// its frames' widths become the breakpoints and every agent is told where the design lives.
+const FIGMA = 'https://www.figma.com/design/gBjL7g8XQgT8Q6dbTsoc7L/Test?node-id=1-2';
+const figmaEvidence = path.join(sandbox, 'figma-evidence');
+fs.mkdirSync(figmaEvidence, { recursive: true });
+const captureCalls = [];
+const figmaToolCalls = [];
+const figmaPrompts = [];
+const snapshotUrl = 'file:///snapshot/index.html';
+const figmaServices = (captureFigma) => ({
+  copilot: { executable: 'fake-copilot', version: 'fake' },
+  renderer,
+  runId: 'figma',
+  evidenceDir: figmaEvidence,
+  execFn,
+  repoRoot,
+  captureFigma,
+  spawnFn: makeSpawnFn(({ prompt }) => figmaPrompts.push(prompt)),
+  runTool: async (name, args) => {
+    figmaToolCalls.push({ name, args });
+    if (name === 'figma-source') {
+      const dir = args[args.indexOf('--capture') + 1];
+      fs.writeFileSync(path.join(dir, 'snapshot.json'), JSON.stringify({ url: snapshotUrl, breakpoints: [375, 1440] }));
+    }
+    if (name === 'discover') {
+      const out = args[args.indexOf('--out') + 1];
+      fs.mkdirSync(out, { recursive: true });
+      fs.writeFileSync(path.join(out, 'discovery.json'), JSON.stringify({
+        ...discovery,
+        breakpoints: [375, 1440],
+        source: { requested_url: snapshotUrl, final_url: snapshotUrl, kind: 'figma', figma: { url: FIGMA, frames: [] } },
+      }));
+    }
+    return { name, code: 0 };
+  },
+});
+const figmaOptions = {
+  figmaUrl: FIGMA,
+  aemHost: 'localhost',
+  aemPort: 4506,
+  breakpoints: [375, 768, 1440],
+  targetPath: '/content/page',
+  planRepairs: 0,
+  model: 'run-wide',
+  effort: 'high',
+};
+const figmaOutcome = await orchestrate(figmaOptions, figmaServices(async (request) => {
+  captureCalls.push(request);
+  fs.mkdirSync(request.outDir, { recursive: true });
+  fs.writeFileSync(path.join(request.outDir, 'capture.json'), '{}');
+  return { status: 'PASS', reused: false, capture: { frames: [{}, {}], mcp_calls: { use_figma: 1, download_assets: 2 } } };
+}));
+expect(captureCalls.length === 1 && captureCalls[0].figmaUrl === FIGMA
+  && captureCalls[0].outDir === path.join(figmaEvidence, 'figma-source') && captureCalls[0].model === 'run-wide',
+`the Figma link must be captured once into the run's figma-source folder, got ${JSON.stringify(captureCalls.map((call) => call.outDir))}`);
+const figmaDiscover = figmaToolCalls.find((call) => call.name === 'discover')?.args || [];
+expect(figmaToolCalls[0]?.name === 'figma-source', 'the snapshot must be built before discovery scans it');
+expect(figmaDiscover[figmaDiscover.indexOf('--url') + 1] === snapshotUrl
+  && figmaDiscover[figmaDiscover.indexOf('--breakpoints') + 1] === '375,1440'
+  && figmaDiscover[figmaDiscover.indexOf('--figma-capture') + 1] === path.join(figmaEvidence, 'figma-source', 'capture.json'),
+`discovery must scan the snapshot at the frames' widths, got ${figmaDiscover.join(' ')}`);
+expect(figmaOutcome.state.inputs.FIGMA_URL === FIGMA && figmaOutcome.state.inputs.BREAKPOINTS.join(',') === '375,1440',
+  `the run must record the Figma source and its breakpoints, got ${JSON.stringify(figmaOutcome.state.inputs)}`);
+const figmaPlanner = figmaPrompts[0] || '';
+expect(figmaPlanner.includes('## Source: a Figma design')
+  && figmaPlanner.includes(path.join(figmaEvidence, 'figma-source', 'design.json'))
+  && figmaPlanner.indexOf('## Source: a Figma design') < figmaPlanner.indexOf('## Task'),
+'agents must be told, before their task, that the source is a Figma design and where its design.json is');
+
+// Without the Figma MCP nothing else may run.
+figmaToolCalls.length = 0;
+figmaPrompts.length = 0;
+const unreachable = await orchestrate(figmaOptions, figmaServices(async () => ({
+  status: 'FAIL', error: 'no Figma MCP call was made: the Figma MCP server is not signed in',
+})));
+expect(unreachable.status === 'FAIL' && unreachable.phases.map((entry) => `${entry.name}:${entry.status}`).join(',') === 'discover:FAIL',
+  `a Figma capture that cannot reach the MCP must stop the run at discovery, got ${unreachable.phases.map((entry) => entry.name).join(',')}`);
+expect(!figmaToolCalls.length && !figmaPrompts.length, 'nothing may be scanned or delegated after a failed Figma capture');
+
+// A resume reuses a Figma discovery only for the same link and frames, never for a site URL.
+fs.mkdirSync(path.join(figmaEvidence, 'discovery'), { recursive: true });
+fs.writeFileSync(path.join(figmaEvidence, 'discovery', 'discovery.json'), JSON.stringify({
+  ...discovery,
+  source: { requested_url: snapshotUrl, kind: 'figma', figma: { url: FIGMA, frames: [{ id: '1:3' }, { id: '1:89' }] } },
+}));
+expect(readCheckpoint({ evidenceDir: figmaEvidence, figmaUrl: FIGMA }).discovery,
+  'the same Figma link must reuse its discovery');
+expect(!readCheckpoint({ evidenceDir: figmaEvidence, figmaUrl: FIGMA.replace('1-2', '9-9') }).discovery,
+  'another Figma node must not reuse the discovery');
+expect(!readCheckpoint({ evidenceDir: figmaEvidence, figmaUrl: FIGMA, figmaFrames: ['1:3'] }).discovery,
+  'another frame selection must not reuse the discovery');
+expect(!readCheckpoint({ evidenceDir: figmaEvidence, siteUrl: snapshotUrl }).discovery,
+  'a site-URL run must never reuse a Figma discovery');
+
+// Only --figma-url makes a Figma run; a Figma link given as a website is refused, not re-routed.
+const viaFlag = parseArgs(['--figma-url', FIGMA]);
+expect(viaFlag.figmaUrl === FIGMA && !viaFlag.siteUrl, '--figma-url must set the Figma source');
+let figmaAsWebsite = null;
+try {
+  parseArgs(['--url', FIGMA]);
+} catch (error) {
+  figmaAsWebsite = error.message;
+}
+expect(figmaAsWebsite?.includes('--figma-url'), `a Figma link passed to --url must point to --figma-url, got ${figmaAsWebsite}`);
+const website = parseArgs(['--url', 'https://example.com', '--target-path', '/content/page']);
+expect(website.siteUrl === 'https://example.com' && !website.figmaUrl, 'a website run must not become a Figma run');
+let bothSources = false;
+try {
+  parseArgs(['--url', 'https://example.com', '--figma-url', FIGMA]);
+} catch {
+  bothSources = true;
+}
+expect(bothSources, 'a site URL and a Figma link together must be refused');
 
 fs.rmSync(sandbox, { recursive: true, force: true });
 

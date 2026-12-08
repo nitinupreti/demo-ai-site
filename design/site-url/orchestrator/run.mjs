@@ -3,13 +3,15 @@
  * Multi-agent orchestrator. Deterministic code owns the phase graph, the locks, the ledger and
  * every verdict; agents only do judgement work inside scopes this file hands them.
  *
- *   node design/site-url/orchestrator/run.mjs --url <live-url> --aem-port 4506
+ *   node design/site-url/orchestrator/run.mjs --url <live-url> --target-path <page> --aem-port 4506
+ *   node design/site-url/orchestrator/run.mjs --figma-url <figma-link> --target-path <page> --aem-port 4506
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import readline from 'node:readline/promises';
+import tls from 'node:tls';
 import { fileURLToPath } from 'node:url';
 
 import { runAgentRole } from './agent.mjs';
@@ -21,6 +23,10 @@ import {
   describeBrokenBundles, focusedTestPlan, planDeployment, runDeployment, runValidation,
   validationPlan, verifyBundles,
 } from './deploy.mjs';
+import {
+  assertFigmaMcp, captureFigmaSource, ensureFigmaSignIn, FigmaMcpError, figmaLogin, isFigmaUrl, normalizeFrameIds,
+  parseFigmaUrl, reusableCapture,
+} from './figma.mjs';
 import { parityComponents, planSummary, sharedDesignPaths, validatePlan } from './plan.mjs';
 import {
   advanceRound, applyParity, createLedger, environmentBlocked, finalizeLedger, ledgerSnapshot,
@@ -91,6 +97,24 @@ export const DEFAULTS = Object.freeze({
 
 function readPrompt(name) {
   return fs.readFileSync(path.join(promptsDir, name), 'utf8');
+}
+
+/**
+ * A role's standing instructions: the shared contract and the role prompt, plus — only for a
+ * Figma source — the note on how to read the captured design.
+ */
+export function rolePrompt(file, { figmaDir } = {}) {
+  const parts = [readPrompt('_contract.md'), '', readPrompt(file)];
+  if (figmaDir) {
+    parts.push([
+      '', readPrompt('_figma-source.md').trimEnd(), '',
+      '### Figma source', '',
+      `- design: \`${path.join(figmaDir, 'design.json')}\``,
+      `- frame renders: \`${path.join(figmaDir, 'frames')}\``,
+      `- snapshot: \`${path.join(figmaDir, 'index.html')}\` (assets in \`${path.join(figmaDir, 'assets')}\`)`,
+    ].join('\n'));
+  }
+  return parts.join('\n');
 }
 
 /** One model and one effort for the whole run, so every agent's work is comparable. */
@@ -200,7 +224,9 @@ function readJson(filePath) {
  * Artefacts from an earlier run that are safe to reuse. Every one is re-verified here rather
  * than trusted, so a resume can never build on a stale plan or a half-written phase.
  */
-export function readCheckpoint({ evidenceDir, siteUrl, targetPath }) {
+export function readCheckpoint({
+  evidenceDir, siteUrl, figmaUrl, figmaFrames, targetPath,
+}) {
   const checkpoint = {
     discovery: null, plan: null, foundations: false, assets: null, workers: [],
   };
@@ -208,8 +234,15 @@ export function readCheckpoint({ evidenceDir, siteUrl, targetPath }) {
   const discovery = readJson(path.join(evidenceDir, 'discovery', 'discovery.json'));
   if (!discovery?.instances?.length || discovery.status !== 'PASS') return checkpoint;
   // Resuming onto a different source would reuse the wrong evidence and the wrong assets.
-  const recorded = discovery.source?.requested_url || discovery.source?.final_url;
-  if (siteUrl && recorded && recorded !== siteUrl) return checkpoint;
+  if (figmaUrl) {
+    const figma = discovery.source?.figma;
+    if (discovery.source?.kind !== 'figma' || figma?.url !== figmaUrl) return checkpoint;
+    if (figmaFrames?.length && figma.frames?.map((frame) => frame.id).join(',') !== figmaFrames.join(',')) return checkpoint;
+  } else {
+    if (discovery.source?.kind === 'figma') return checkpoint;
+    const recorded = discovery.source?.requested_url || discovery.source?.final_url;
+    if (siteUrl && recorded && recorded !== siteUrl) return checkpoint;
+  }
   checkpoint.discovery = discovery;
 
   const plan = readJson(path.join(evidenceDir, 'plan.json'));
@@ -259,11 +292,18 @@ export function parseArgs(argv) {
     const value = argv[index + 1];
     switch (flag) {
       case '--url': options.siteUrl = value; index += 1; break;
+      case '--figma-url': options.figmaUrl = value; index += 1; break;
+      case '--figma-frames': options.figmaFrames = normalizeFrameIds(value); index += 1; break;
+      case '--figma-login': options.figmaLogin = true; break;
       case '--target-path': options.targetPath = value; index += 1; break;
       case '--aem-host': options.aemHost = value; index += 1; break;
       case '--aem-port': options.aemPort = Number.parseInt(value, 10); index += 1; break;
       case '--aem-user': options.aemUser = value; index += 1; break;
-      case '--breakpoints': options.breakpoints = value.split(',').map((entry) => Number.parseInt(entry.trim(), 10)); index += 1; break;
+      case '--breakpoints':
+        options.breakpoints = value.split(',').map((entry) => Number.parseInt(entry.trim(), 10));
+        options.breakpointsGiven = true;
+        index += 1;
+        break;
       case '--settle-ms': options.settleMs = Number.parseInt(value, 10); index += 1; break;
       case '--max-parallel': options.maxParallel = Number.parseInt(value, 10); index += 1; break;
       case '--component-attempts': options.componentAttempts = Number.parseInt(value, 10); index += 1; break;
@@ -281,11 +321,23 @@ export function parseArgs(argv) {
         if (flag.startsWith('--model:') || flag.startsWith('--effort:')) {
           throw new Error(`${flag} is not supported: one model and one effort govern the whole run.`);
         }
-        if (!flag.startsWith('--') && !options.siteUrl) options.siteUrl = flag;
+        if (!flag.startsWith('--') && !options.siteUrl && !options.figmaUrl) options.siteUrl = flag;
         else throw new Error(`Unknown argument: ${flag}`);
     }
   }
+  if (options.siteUrl && options.figmaUrl) throw new Error('Pass either --url or --figma-url, not both.');
+  assertWebsiteUrl(options.siteUrl, '--url');
   return options;
+}
+
+/**
+ * A Figma design is migrated only with --figma-url, which is also the only way a run ever needs
+ * the Figma MCP. A Figma link given as a website is refused instead.
+ */
+export function assertWebsiteUrl(value, setting) {
+  if (value && isFigmaUrl(value)) {
+    throw new Error(`${setting} is for a website. To migrate a Figma design, pass the link with --figma-url.`);
+  }
 }
 
 /** Runs tasks with a bounded pool; this is the only place real parallelism happens. */
@@ -366,10 +418,19 @@ async function runStages(rawOptions, services, timings) {
   };
 
   const checkpoint = options.resume
-    ? readCheckpoint({ evidenceDir, siteUrl: options.siteUrl, targetPath: options.targetPath })
+    ? readCheckpoint({
+      evidenceDir,
+      siteUrl: options.siteUrl,
+      figmaUrl: options.figmaUrl,
+      figmaFrames: options.figmaFrames,
+      targetPath: options.targetPath,
+    })
     : {
       discovery: null, plan: null, foundations: false, assets: null, workers: [],
     };
+  // A Figma source is read through its captured snapshot; agents get its design files too.
+  const figmaDir = options.figmaUrl ? path.join(evidenceDir, 'figma-source') : null;
+  const promptFor = (file) => rolePrompt(file, { figmaDir });
 
   // Cheap reasoning is for iterating, not for certifying, so the bar it may claim moves with it.
   // An explicit --visual-pass-ratio still wins: a stated number is never overridden.
@@ -391,6 +452,7 @@ async function runStages(rawOptions, services, timings) {
     run_id: runId,
     inputs: {
       SITE_URL: options.siteUrl,
+      ...(options.figmaUrl ? { FIGMA_URL: options.figmaUrl, FIGMA_FRAMES: options.figmaFrames || 'auto' } : {}),
       AEM_HOST: options.aemHost,
       AEM_PORT: options.aemPort,
       BREAKPOINTS: options.breakpoints,
@@ -405,24 +467,65 @@ async function runStages(rawOptions, services, timings) {
       + `${formatDuration(timings.previous.total_seconds)} (timings.json)`);
   }
 
-  // 1. Discovery — deterministic, no model.
+  // 1. Discovery — deterministic, no model. A Figma source is first captured through the Figma
+  // MCP server and built into a static snapshot, which discovery then scans like any live page.
   let phase = startPhase('discover');
   const discoveryDir = path.join(evidenceDir, 'discovery');
   let discovery = checkpoint.discovery;
   if (!discovery) {
+    let sourceUrl = options.siteUrl;
+    const sourceArgs = [];
+    if (figmaDir) {
+      const captured = await (services.captureFigma || captureFigmaSource)({
+        figmaUrl: options.figmaUrl,
+        frames: options.figmaFrames,
+        outDir: figmaDir,
+        copilot,
+        model: options.model,
+        effort: options.effort,
+        spawnFn,
+        fetchFn: options.fetchFn,
+        renderer,
+        cwd: repoRoot,
+        server: options.figmaServer,
+      });
+      if (captured.status !== 'PASS') {
+        endPhase(phase, 'FAIL', `Figma capture failed: ${captured.error}`);
+        return { status: 'FAIL', phases, state };
+      }
+      const calls = captured.capture.mcp_calls || {};
+      renderer.note(captured.reused
+        ? 'Figma capture reused from this run; no Figma calls made'
+        : `Figma capture: ${captured.capture.frames.length} frame(s) using ${(calls.use_figma || 0) + (calls.download_assets || 0)} Figma MCP call(s)`);
+      const built = await runTool('figma-source', [path.join(toolsDir, 'figma-source.mjs'), '--capture', figmaDir]);
+      const snapshot = readJson(path.join(figmaDir, 'snapshot.json'));
+      if (built.code !== 0 || !snapshot?.url) {
+        endPhase(phase, 'FAIL', 'figma-source tool could not build the snapshot');
+        return { status: 'FAIL', phases, state };
+      }
+      sourceUrl = snapshot.url;
+      // A Figma source's breakpoints are its frames' widths, whatever was configured.
+      options.breakpoints = snapshot.breakpoints;
+      sourceArgs.push('--figma-capture', path.join(figmaDir, 'capture.json'));
+    }
     const discoveryResult = await runTool('discover', [
       path.join(toolsDir, 'discover.mjs'),
-      '--url', options.siteUrl,
+      '--url', sourceUrl,
       '--out', discoveryDir,
       '--breakpoints', options.breakpoints.join(','),
       '--settle-ms', String(options.settleMs),
       '--run-id', runId,
+      ...sourceArgs,
     ]);
     if (discoveryResult.code !== 0) {
       endPhase(phase, 'FAIL', 'discovery tool failed');
       return { status: 'FAIL', phases, state };
     }
     discovery = JSON.parse(fs.readFileSync(path.join(discoveryDir, 'discovery.json'), 'utf8'));
+  }
+  if (figmaDir) {
+    options.breakpoints = discovery.breakpoints;
+    state.inputs.BREAKPOINTS = options.breakpoints;
   }
   const instanceOrder = new Map(discovery.instances.map((instance) => [instance.id, instance.order]));
   const discoverySummary = `${discovery.instances.length} instances, fingerprint ${discovery.source_fingerprint.slice(0, 20)}`;
@@ -446,7 +549,7 @@ async function runStages(rawOptions, services, timings) {
   for (let attempt = 1; attempt <= options.planRepairs + 1 && !plan; attempt += 1) {
     const agentDir = path.join(evidenceDir, 'agents', `planner-${attempt}`);
     const task = [
-      readPrompt('_contract.md'), '', readPrompt('planner.md'), '',
+      promptFor('planner.md'), '',
       '## Task', '',
       `- run_id: \`${runId}\``,
       `- discovery: \`${path.relative(repoRoot, path.join(discoveryDir, 'discovery.json'))}\``,
@@ -504,7 +607,7 @@ async function runStages(rawOptions, services, timings) {
         role: 'foundations',
         id,
         prompt: [
-          readPrompt('_contract.md'), '', readPrompt('foundations.md'), '',
+          promptFor('foundations.md'), '',
           '## Task', '',
           `- plan: \`${path.relative(repoRoot, planPath)}\``,
           `- discovery: \`${path.relative(repoRoot, path.join(discoveryDir, 'discovery.json'))}\``,
@@ -649,7 +752,7 @@ async function runStages(rawOptions, services, timings) {
             id: componentId,
             componentId,
             prompt: [
-              readPrompt('_contract.md'), '', readPrompt('component.md'), '',
+              promptFor('component.md'), '',
               '## Task', '',
               '```json',
               JSON.stringify({
@@ -1005,7 +1108,7 @@ async function runStages(rawOptions, services, timings) {
           role: 'remediation',
           id: 'fix-shared',
           prompt: [
-            readPrompt('_contract.md'), '', readPrompt('foundations.md'), '',
+            promptFor('foundations.md'), '',
             '## Task', '',
             '```json',
             JSON.stringify({
@@ -1073,7 +1176,7 @@ async function runStages(rawOptions, services, timings) {
           role: 'remediation',
           id: `fix-${label}`,
           prompt: [
-            readPrompt('_contract.md'), '', readPrompt('remediation.md'), '',
+            promptFor('remediation.md'), '',
             '## Task', '',
             '```json',
             JSON.stringify({
@@ -1235,7 +1338,77 @@ async function runStages(rawOptions, services, timings) {
   };
 }
 
+const HELP = () => `
+orchestrator/run.mjs — multi-agent AEM migration
+
+  node design/site-url/orchestrator/run.mjs --url <website> --target-path <page> --aem-port <port>
+  node design/site-url/orchestrator/run.mjs --figma-url <figma-link> --target-path <page> --aem-port <port>
+
+Source (exactly one):
+  --url <url>               Website (live page) to migrate
+  --figma-url <url>         Figma Design link: one frame, or a section/page with a frame per breakpoint.
+                            Read only through the Figma MCP server configured in your editor
+                            (.vscode/mcp.json, VS Code user mcp.json, Cursor, .mcp.json); without one
+                            the run stops with "Figma MCP not configured"
+  --figma-frames <ids>      Figma frame ids to use, e.g. 1:3,1:46,1:89 (default: auto-detect)
+  --figma-login             Sign GitHub Copilot CLI in once to the editor's Figma MCP server, then exit
+
+Target and AEM:
+  --target-path <path>      AEM page path, e.g. /content/site/us/en/page (required)
+  --aem-host <host>         Default from AEM_HOST or localhost
+  --aem-port <port>         Default from AEM_PORT or 4502
+  --aem-user <name>         Default from AEM_USER or admin; password from AEM_PASSWORD
+
+Tuning:
+  --breakpoints <list>      Default 375,768,1440 (a Figma source uses its frame widths)
+  --settle-ms <n>           Discovery settle before scanning (default ${DEFAULTS.settleMs});
+                            raised automatically on one retry if the layout is still moving
+  --max-parallel <n>        Component workers in flight (default ${DEFAULTS.maxParallel})
+  --component-attempts <n>  Attempts per component before the run fails (default ${DEFAULTS.componentAttempts})
+  --visual-pass-ratio <n>   Pin the minimum ratio; otherwise derived from effort
+                            (${Object.entries(EFFORT_THRESHOLDS).map(([k, v]) => `${k} ${v}`).join(', ')})
+  --max-parity-retries <n>  Attempts per component before it is failed-final (default ${DEFAULTS.maxParityRetries})
+  --model <id>              Model id or name; chosen from the account's list when omitted
+  --effort <level>          Limited to what the chosen model advertises; asked for when omitted
+                            One model and one effort govern every agent in the run
+
+Run control:
+  --list-models             List the models this GitHub account can use, then exit
+  --evidence-dir <path>
+  --resume <run-id|path>    Continue a previous run, reusing every phase it verifiably finished
+                            and the model and effort it started with
+  --dry-run                 Validate inputs and exit
+  --help
+`;
+
+/**
+ * Node only trusts its bundled roots, so behind a TLS-inspecting proxy every asset download
+ * fails while Chrome works. Adding the operating system's roots gives Node the trust Chrome has.
+ */
+function trustSystemCertificates() {
+  if (typeof tls.setDefaultCACertificates !== 'function' || typeof tls.getCACertificates !== 'function') return;
+  try {
+    tls.setDefaultCACertificates([...new Set([...tls.getCACertificates('default'), ...tls.getCACertificates('system')])]);
+  } catch { /* keep Node's own trust store */ }
+}
+
+/** Reachability is reported, never enforced: bot protection can refuse Node and still serve Chrome. */
+async function probe(url, label) {
+  for (const method of ['HEAD', 'GET']) {
+    try {
+      const response = await fetch(url, { method, redirect: 'follow', signal: AbortSignal.timeout(15000) });
+      await response.body?.cancel();
+      if (response.ok || (response.status >= 300 && response.status < 400)) return `${label} reachable (HTTP ${response.status})`;
+      if (method === 'GET') return `WARNING: ${label} answered HTTP ${response.status}: ${url}`;
+    } catch (error) {
+      if (method === 'GET') return `WARNING: ${label} is not reachable (${error.cause?.code || error.message}): ${url}`;
+    }
+  }
+  return null;
+}
+
 async function main() {
+  trustSystemCertificates();
   const options = parseArgs(process.argv.slice(2));
 
   // Listing what the account can use is a question about the account, not about a migration.
@@ -1248,33 +1421,22 @@ async function main() {
     return;
   }
 
-  if (options.help || !options.siteUrl) {
-    console.log(`
-orchestrator/run.mjs — multi-agent AEM migration
-
-  --url <url>               Live source URL (required)
-  --target-path <path>      AEM page path, e.g. /content/site/us/en/page (required)
-  --aem-host <host>         Default from AEM_HOST or localhost
-  --aem-port <port>         Default from AEM_PORT or 4502
-  --aem-user <name>         Default from AEM_USER or admin; password from AEM_PASSWORD
-  --breakpoints <list>      Default 375,768,1440
-  --settle-ms <n>           Discovery settle before scanning (default ${DEFAULTS.settleMs});
-                            raised automatically on one retry if the layout is still moving
-  --max-parallel <n>        Component workers in flight (default ${DEFAULTS.maxParallel})
-  --component-attempts <n>  Attempts per component before the run fails (default ${DEFAULTS.componentAttempts})
-  --visual-pass-ratio <n>   Pin the minimum ratio; otherwise derived from effort
-                            (${Object.entries(EFFORT_THRESHOLDS).map(([k, v]) => `${k} ${v}`).join(', ')})
-  --max-parity-retries <n>  Attempts per component before it is failed-final (default ${DEFAULTS.maxParityRetries})
-  --model <id>              Model id or name; chosen from the account's list when omitted
-  --effort <level>          Limited to what the chosen model advertises; asked for when omitted
-                            One model and one effort govern every agent in the run
-  --list-models             List the models this GitHub account can use, then exit
-  --evidence-dir <path>
-  --resume <run-id|path>    Continue a previous run, reusing every phase it verifiably finished
-                            and the model and effort it started with
-  --dry-run                 Validate inputs and exit
-`);
+  if (options.figmaLogin) {
+    ensureCopilot();
+    process.exitCode = await figmaLogin(findCopilot(), { repoRoot: defaultRepoRoot });
     return;
+  }
+
+  if (options.help || (!options.siteUrl && !options.figmaUrl)) {
+    console.log(HELP());
+    return;
+  }
+
+  if (options.figmaUrl) {
+    options.figmaUrl = parseFigmaUrl(options.figmaUrl).url;
+    if (options.breakpointsGiven) {
+      console.log('Note: --breakpoints is ignored for a Figma source; its frames\' widths are the breakpoints.');
+    }
   }
 
   if (!options.targetPath) {
@@ -1333,9 +1495,33 @@ orchestrator/run.mjs — multi-agent AEM migration
   options.model = settled.model;
   options.effort = settled.effort;
 
+  // --figma-url reads Figma only through the Figma MCP server configured in the developer's
+  // editor (.vscode/mcp.json and the like); none there is "Figma MCP not configured". A resume
+  // that already holds this capture needs no Figma call, so it is not asked for one.
+  if (options.figmaUrl) {
+    const capturedBefore = resumeDir && reusableCapture(path.join(evidenceDir, 'figma-source'), {
+      figmaUrl: options.figmaUrl, frames: options.figmaFrames,
+    });
+    if (capturedBefore) {
+      console.log('Figma source: reusing this run\'s capture; no Figma MCP call needed.');
+    } else {
+      process.stdout.write('Checking the Figma MCP server from mcp.json ... ');
+      const figmaMcp = await assertFigmaMcp({ repoRoot: defaultRepoRoot });
+      options.figmaServer = figmaMcp.server;
+      console.log(`${figmaMcp.status}: "${figmaMcp.server.name}" (${figmaMcp.server.url}) from ${figmaMcp.server.source}`);
+      // The capture runs in Copilot CLI; a missing sign-in is opened in the browser right here.
+      process.stdout.write('Checking Copilot CLI\'s Figma sign-in ... ');
+      console.log(await ensureFigmaSignIn(copilot, { server: figmaMcp.server, cwd: defaultRepoRoot }));
+    }
+  } else {
+    console.log(await probe(options.siteUrl, 'Source'));
+  }
+  const aemProbe = await probe(`http://${options.aemHost}:${options.aemPort}/libs/granite/core/content/login.html`, 'AEM author');
+  console.log(aemProbe);
+
   const renderer = createRenderer({ stageIds: PHASES });
   renderer.runHeader({
-    siteUrl: options.siteUrl,
+    siteUrl: options.figmaUrl ? `${options.figmaUrl} (Figma)` : options.siteUrl,
     aemUrl: `http://${options.aemHost}:${options.aemPort}`,
     runId,
     evidenceDir: path.relative(defaultRepoRoot, evidenceDir),
@@ -1375,7 +1561,7 @@ orchestrator/run.mjs — multi-agent AEM migration
     },
     {
       evidenceDir: path.relative(defaultRepoRoot, evidenceDir),
-      targetUrl: null,
+      targetUrl: `http://${options.aemHost}:${options.aemPort}${options.targetPath}.html?wcmmode=disabled`,
       components: (outcome.ledger?.components || []).map((entry) => ({
         id: entry.id, status: entry.status, duration_seconds: null,
       })),
@@ -1388,7 +1574,14 @@ orchestrator/run.mjs — multi-agent AEM migration
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   main().catch((error) => {
-    console.error(`orchestrator failed: ${error.stack || error.message}`);
+    if (error instanceof FigmaMcpError) {
+      // A setup problem, not a crash: the message and the fix, without a stack trace.
+      process.stdout.write('\n');
+      console.error(`ERROR: ${error.message}`);
+      if (error.hint) console.error(`  ${error.hint}`);
+    } else {
+      console.error(`orchestrator failed: ${error.stack || error.message}`);
+    }
     process.exitCode = 1;
   });
 }
