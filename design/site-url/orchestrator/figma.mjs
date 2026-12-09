@@ -683,51 +683,23 @@ export async function assertFigmaMcp({ repoRoot, env, fetchFn } = {}) {
     + (local ? ' Start the Figma desktop app and enable its MCP server.' : ' Check the network or proxy, then retry.'));
 }
 
-/** Copilot CLI writes one log per process, named after its pid. */
-function cliLogText(pid, copilotHome) {
-  const dir = path.join(copilotHome || process.env.COPILOT_HOME || path.join(os.homedir(), '.copilot'), 'logs');
-  try {
-    const file = fs.readdirSync(dir).find((name) => name.endsWith(`-${pid}.log`));
-    return file ? fs.readFileSync(path.join(dir, file), 'utf8') : '';
-  } catch {
-    return '';
-  }
-}
-
-/**
- * Opens Copilot CLI's own Figma sign-in, which opens the browser, and waits for it. On Windows it
- * runs in a window of its own that is closed as soon as the CLI reports the sign-in succeeded;
- * elsewhere it takes over this terminal until the user types /exit.
- */
+/** Keep Copilot's first-run prompts and any OAuth link visible in the caller's terminal. */
 export async function signInFigmaMcp(copilot, {
-  server, cwd, log = console.log, spawnFn = spawn, platform = process.platform, copilotHome,
-  timeoutMs = 5 * 60 * 1000, pollMs = 2000,
+  server, cwd, log = console.log, spawnFn = spawn, interactive = process.stdin.isTTY,
 } = {}) {
-  const ownWindow = platform === 'win32';
-  log(ownWindow
-    ? 'Opening the Figma sign-in in your browser. Approve access there; the Copilot CLI window that opens closes by itself.'
-    : 'Opening the Figma sign-in in your browser. Approve access there, then type /exit to continue.');
-  const child = spawnFn(copilot.executable, ['--additional-mcp-config', mcpConfigArgument(server), '-i', '/mcp auth figma'], ownWindow
-    ? { cwd, detached: true, stdio: 'ignore', windowsHide: false, shell: false }
-    : { cwd, stdio: 'inherit', shell: false });
-  const outcome = await new Promise((resolve) => {
-    let settled = false;
-    const finish = (value) => {
-      if (settled) return;
-      settled = true;
-      clearInterval(poll);
-      clearTimeout(timer);
-      resolve(value);
-    };
-    const timer = setTimeout(() => finish('timeout'), timeoutMs);
-    const poll = setInterval(() => {
-      if (/Successfully authenticated with figma/i.test(cliLogText(child.pid, copilotHome))) finish('authenticated');
-    }, pollMs);
-    child.once('error', () => finish('failed'));
-    child.once('close', () => finish(/Successfully authenticated with figma/i.test(cliLogText(child.pid, copilotHome)) ? 'authenticated' : 'closed'));
+  if (!interactive) throw new FigmaMcpError('Figma MCP not signed in', `Sign-in requires an interactive terminal. ${loginHint}`);
+  log('Starting Figma sign-in in this terminal. Complete any Copilot prompts. If no browser tab opens,'
+    + ' open the sign-in link if Copilot displays one. After approval, type /exit in Copilot to continue.');
+  await new Promise((resolve, reject) => {
+    const child = spawnFn(copilot.executable, ['--additional-mcp-config', mcpConfigArgument(server), '-i', '/mcp auth figma'],
+      { cwd, stdio: 'inherit', shell: false });
+    child.once('error', (error) => reject(new FigmaMcpError('Figma MCP sign-in failed', `Could not launch Copilot CLI: ${error.message}`)));
+    child.once('close', (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new FigmaMcpError('Figma MCP sign-in failed',
+        `Copilot CLI ${signal ? `was terminated by ${signal}` : `exited with code ${code}`}. See the terminal output above.`));
+    });
   });
-  if (ownWindow && child.exitCode === null) child.kill();
-  return outcome;
 }
 
 /**
@@ -735,18 +707,16 @@ export async function signInFigmaMcp(copilot, {
  * sign-in is opened in the browser right away and the run carries on once it succeeds.
  */
 export async function ensureFigmaSignIn(copilot, {
-  server, cwd, log = console.log, interactive = process.stdin.isTTY, ...options
+  server, cwd, log = console.log, ...options
 } = {}) {
   let status = await figmaMcpStatus(copilot, { server, cwd, spawnFn: options.spawnFn });
-  if (status === 'connected') return status;
-  if (status === 'needs-auth' && interactive) {
+  if (status === 'needs-auth') {
     await signInFigmaMcp(copilot, { server, cwd, log, ...options });
     status = await figmaMcpStatus(copilot, { server, cwd, spawnFn: options.spawnFn });
-    if (status === 'connected') return status;
   }
+  if (status === 'connected') return status;
   throw new FigmaMcpError('Figma MCP not signed in', status === 'needs-auth'
-    ? `Copilot CLI, which runs the capture, is not signed in to "${server.name}" (${server.url}).`
-      + (interactive ? ' The browser sign-in did not complete; run again to retry.' : ` ${loginHint}`)
+    ? `Copilot CLI is still not signed in to "${server.name}" (${server.url}). ${loginHint}`
     : `Copilot CLI could not use "${server.name}" (${server.url}): ${status}.`);
 }
 

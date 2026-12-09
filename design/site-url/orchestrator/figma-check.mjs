@@ -12,7 +12,7 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 
 import {
-  assertFigmaMcp, captureFigmaSource, dumpScript, ensureFigmaSignIn, FigmaMcpError, figmaMcpStatus, findEditorFigmaMcp,
+  assertFigmaMcp, captureFigmaSource, dumpScript, ensureFigmaSignIn, figmaLogin, FigmaMcpError, figmaMcpStatus, findEditorFigmaMcp,
   isMcpAssetUrl, NOT_CONFIGURED, parseFigmaUrl,
 } from './figma.mjs';
 import {
@@ -123,7 +123,7 @@ expect(down?.message === 'Figma MCP not running' && down.hint.includes('ECONNREF
 const notMcp = await rejection(assertFigmaMcp({ repoRoot: workspace, env, fetchFn: answering(404, null) }));
 expect(notMcp?.message === 'Figma MCP not running', 'an endpoint that is not an MCP server must not count as running');
 
-// The CLI status probe, used only by --figma-login, hands the session the editor's own definition.
+// The CLI status probe hands the session the editor's own definition.
 const connected = fakeCopilot(() => [status('pending'), status('connected')]);
 expect(await figmaMcpStatus(copilot, { server: found, spawnFn: connected.spawnFn }) === 'connected', 'a connected CLI session must report connected');
 const handed = JSON.parse(connected.launches[0][connected.launches[0].indexOf('--additional-mcp-config') + 1]);
@@ -132,45 +132,45 @@ expect(handed.mcpServers.figma.url === 'https://mcp.figma.com/mcp' && handed.mcp
 expect(await figmaMcpStatus(copilot, { server: found, spawnFn: fakeCopilot(() => signedOut).spawnFn }) === 'needs-auth',
   'a CLI session that is not signed in must report needs-auth');
 
-// Not signed in: the run opens the browser sign-in itself, notices it succeed, closes it and goes on.
-const copilotHome = path.join(editorRoot, 'copilot-home');
-fs.mkdirSync(path.join(copilotHome, 'logs'), { recursive: true });
+// A developer must be able to answer Copilot's first-run prompts before OAuth can open a browser.
 const launched = [];
 let signedIn = false;
 const signInSpawn = (executable, args, spawnOptions) => {
   launched.push({ args, spawnOptions });
   if (!args.includes('-i')) return fakeCopilot(() => (signedIn ? [status('connected')] : signedOut)).spawnFn(executable, args);
-  const window = new EventEmitter();
-  window.pid = 4242;
-  window.exitCode = null;
-  window.kill = () => {
-    window.killed = true;
-    window.exitCode = 1;
-    setImmediate(() => window.emit('close', 1));
-  };
+  const session = new EventEmitter();
   setImmediate(() => {
-    signedIn = true;
-    fs.writeFileSync(path.join(copilotHome, 'logs', 'process-1-4242.log'), 'Waiting for authorization in browser...\nSuccessfully authenticated with figma\n');
+    signedIn = spawnOptions.stdio === 'inherit' && !spawnOptions.detached;
+    session.emit('close', signedIn ? 0 : 1);
   });
-  launched.window = window;
-  return window;
+  return session;
 };
 const messages = [];
 const afterSignIn = await ensureFigmaSignIn(copilot, {
-  server: found, spawnFn: signInSpawn, interactive: true, platform: 'win32', copilotHome, pollMs: 10, log: (text) => messages.push(text),
+  server: found, spawnFn: signInSpawn, interactive: true, log: (text) => messages.push(text),
 });
 const signInLaunch = launched.find((entry) => entry.args.includes('-i'));
 expect(afterSignIn === 'connected', `a successful browser sign-in must let the run continue, got ${afterSignIn}`);
-expect(signInLaunch?.args.includes('/mcp auth figma') && signInLaunch.spawnOptions.detached === true
-  && signInLaunch.spawnOptions.windowsHide === false, 'the sign-in must open in its own window on Windows');
-expect(launched.window?.killed === true, 'the sign-in window must be closed once the sign-in succeeded');
-expect(messages.some((text) => text.includes('browser')), 'the user must be told the browser is opening');
+expect(signInLaunch?.args.includes('/mcp auth figma') && launched.length === 3 && !launched[2].args.includes('-i'),
+  'the migration must recheck the connection after the developer exits the sign-in session');
+expect(messages.some((text) => text.includes('/exit')), 'tell the developer how to return to the migration');
+
+const failedLogin = await rejection(figmaLogin(copilot, {
+  repoRoot: workspace, interactive: true, log: () => {},
+  spawnFn: () => {
+    const session = new EventEmitter();
+    setImmediate(() => session.emit('close', 7));
+    return session;
+  },
+}));
+expect(failedLogin instanceof FigmaMcpError && failedLogin.hint.includes('code 7'),
+  'an explicit login that cannot start the sign-in flow must report the CLI failure');
 
 // Without a terminal nobody can approve in a browser, so nothing is opened and the error says what to do.
 signedIn = false;
 launched.length = 0;
 const headless = await rejection(ensureFigmaSignIn(copilot, {
-  server: found, spawnFn: signInSpawn, interactive: false, platform: 'win32', copilotHome,
+  server: found, spawnFn: signInSpawn, interactive: false,
 }));
 expect(headless?.message === 'Figma MCP not signed in' && headless.hint.includes('--figma-login')
   && !launched.some((entry) => entry.args.includes('-i')),
